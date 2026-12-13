@@ -5392,23 +5392,34 @@ static void RevokePendingGoogleTokens() {
     }
 }
 
-// The project is obtained for the same session; a project of another user is never made up.
-static void ResolveAntigravityProject(StoredToken* token) {
-    if (g_unloading || !token->accountId.empty()) return;
+// The project is obtained for the same session; a project of another user is never made up. The
+// same answer names the plan (the paid tier, else the current one). Returns false if it failed.
+// The platform must be one of Google's ClientMetadata.Platform values: plain "WINDOWS" is refused
+// with HTTP 400, and without the project the quota summary is refused or incomplete.
+static bool LoadAntigravityCodeAssist(StoredToken* token, std::wstring* plan) {
+    if (g_unloading) return false;
     std::wstring headers = L"Authorization: Bearer " + token->accessToken +
         L"\r\nContent-Type: application/json\r\nAccept: application/json\r\n";
     OAuthSecretWiper headerWiper{headers};
     HttpResult result = HttpRequest(L"POST", L"cloudcode-pa.googleapis.com", L"/v1internal:loadCodeAssist",
         kAntigravityUserAgent, headers,
-        R"({"metadata":{"ideType":"ANTIGRAVITY","platform":"WINDOWS","pluginType":"GEMINI"}})",
+        R"({"metadata":{"ideType":"ANTIGRAVITY","platform":"WINDOWS_AMD64","pluginType":"GEMINI"}})",
         true);
     WipeBuffer(headers);
-    if (result.ok && result.status >= 200 && result.status < 300) {
-        try {
-            auto root = JsonObject::Parse(Utf8ToWide(result.body));
+    if (!result.ok || result.status < 200 || result.status >= 300) return false;
+    try {
+        auto root = JsonObject::Parse(Utf8ToWide(result.body));
+        if (token->accountId.empty()) {
             token->accountId = GetStr(root, L"cloudaicompanionProject");
             if (token->accountId.empty()) token->accountId = GetStr(GetObj(root, L"cloudaicompanionProject"), L"id");
-        } catch (...) {}
+        }
+        if (plan) {
+            *plan = GetStr(GetObj(root, L"paidTier"), L"name");
+            if (plan->empty()) *plan = GetStr(GetObj(root, L"currentTier"), L"name");
+        }
+        return true;
+    } catch (...) {
+        return false;
     }
 }
 
@@ -6079,7 +6090,7 @@ static void DoAntigravityLogin(const LoginRequest& req) {
     WipeBuffer(verifier);
     WipeBuffer(code);
     if (result == TokenEndpointResult::Success && !token.refreshToken.empty() && !g_unloading) {
-        ResolveAntigravityProject(&token);
+        LoadAntigravityCodeAssist(&token, nullptr);
         if (g_unloading) return;
         uint64_t savedIdentity = 0;
         auto saved = SaveStoredTokenIfCurrent(req.idHash, req.authEpoch, token, &savedIdentity);
@@ -8992,7 +9003,19 @@ static void FetchAntigravityAccount(const AccountConfig& account, AccountData* d
         refreshed = true;
     }
     bool missingProject = token.accountId.empty();
-    ResolveAntigravityProject(&token);
+    std::wstring cloudPlan = data->plan;
+    ULONGLONG planFetchedMs = data->planFetchedMs;
+    {
+        ULONGLONG nowMs = NowUnixMs();
+        if (missingProject || cloudPlan.empty() || !planFetchedMs ||
+            nowMs - planFetchedMs > 6ULL * 60 * 60 * 1000) {
+            std::wstring plan;
+            if (LoadAntigravityCodeAssist(&token, &plan)) {
+                if (!plan.empty()) cloudPlan = std::move(plan);
+                planFetchedMs = nowMs;
+            }
+        }
+    }
     if (g_unloading) return;
     if (missingProject && !token.accountId.empty()) {
         uint64_t savedIdentity = 0;
@@ -9016,6 +9039,7 @@ static void FetchAntigravityAccount(const AccountConfig& account, AccountData* d
         }
     }
     HttpResult result;
+    bool subscriptionRefused = false;
     for (int attempt = 0; attempt < 2 && !g_unloading; ++attempt) {
         bool renew = false;
         bool authFailed = false;
@@ -9027,6 +9051,14 @@ static void FetchAntigravityAccount(const AccountConfig& account, AccountData* d
                 if (g_unloading) break;
                 result = HttpRequest(L"POST", host, operation, kAntigravityUserAgent, headers, body, true);
                 if (usageHttpStatus) *usageHttpStatus = result.status;
+                if (result.status == 403 &&
+                    result.body.find("SUBSCRIPTION_REQUIRED") != std::string::npos) {
+                    // Google refuses the quota for this account (no license or project): signing in
+                    // again does not help.
+                    if (wcscmp(host, L"cloudcode-pa.googleapis.com") != 0) continue;
+                    subscriptionRefused = true;
+                    break;
+                }
                 if (result.status == 401 || result.status == 403) {
                     // The daily host may reject a session the primary one accepted; a rejection by
                     // the primary host ends this attempt.
@@ -9058,15 +9090,25 @@ static void FetchAntigravityAccount(const AccountConfig& account, AccountData* d
                         }
                         fresh.lastSuccessMs = NowUnixMs();
                         fresh.stale = false;
+                        fresh.plan = cloudPlan;
+                        fresh.planFetchedMs = planFetchedMs;
                         *data = std::move(fresh);
                         return;
                     }
                 }
             }
-            if (authFailed || renew || data->needsLogin || *retryAfterSec > 0 || g_unloading) break;
+            if (authFailed || renew || subscriptionRefused || data->needsLogin || *retryAfterSec > 0 ||
+                g_unloading) {
+                break;
+            }
         }
         WipeBuffer(headers);
         if (data->needsLogin || *retryAfterSec > 0 || g_unloading) return;
+        if (subscriptionRefused) {
+            data->stale = true;
+            data->error = Tr(Str::AntigravityAntigravityQuotaUnavailable);
+            return;
+        }
         if (renew && refresh()) { refreshed = true; continue; }
         if (renew) return;
         if (authFailed) {
